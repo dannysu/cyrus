@@ -96,10 +96,9 @@ export class RefreshTokenCommand extends BaseCommand {
 			console.log("Opening Linear OAuth flow in your browser...");
 
 			// Use the proxy's OAuth flow with a callback to localhost
-			const serverPort = process.env.CYRUS_SERVER_PORT
-				? parseInt(process.env.CYRUS_SERVER_PORT, 10)
-				: 3456;
-			const callbackUrl = `http://localhost:${serverPort}/callback`;
+			// Use a different port (3457) to avoid conflict with the main application server (3456)
+			const callbackPort = 3457;
+			const callbackUrl = `http://localhost:${callbackPort}/callback`;
 			const proxyUrl = this.app.getProxyUrl();
 			const oauthUrl = `${proxyUrl}/oauth/authorize?callback=${encodeURIComponent(
 				callbackUrl,
@@ -112,12 +111,14 @@ export class RefreshTokenCommand extends BaseCommand {
 
 			// Start a temporary server to receive the OAuth callback
 			let tokenReceived: string | null = null;
+			let workspaceIdReceived: string | null = null;
 
 			const server = await new Promise<any>((resolve) => {
 				const s = http.createServer((req: any, res: any) => {
 					if (req.url?.startsWith("/callback")) {
-						const url = new URL(req.url, `http://localhost:${serverPort}`);
+						const url = new URL(req.url, `http://localhost:${callbackPort}`);
 						tokenReceived = url.searchParams.get("token");
+						workspaceIdReceived = url.searchParams.get("workspaceId");
 
 						res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
 						res.end(`
@@ -137,7 +138,7 @@ export class RefreshTokenCommand extends BaseCommand {
 						res.end("Not found");
 					}
 				});
-				s.listen(serverPort, () => {
+				s.listen(callbackPort, () => {
 					console.log("Waiting for OAuth callback...");
 					resolve(s);
 				});
@@ -176,6 +177,9 @@ export class RefreshTokenCommand extends BaseCommand {
 					const currentRepo = cfg.repositories[i];
 					if (currentRepo && currentRepo.linearToken === oldToken) {
 						currentRepo.linearToken = newToken;
+						if (workspaceIdReceived) {
+							currentRepo.linearWorkspaceId = workspaceIdReceived;
+						}
 						updatedCount++;
 						this.logSuccess(`Updated token for ${currentRepo.name}`);
 					}

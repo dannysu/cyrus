@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { CloudflareTunnelClient } from "cyrus-cloudflare-tunnel-client";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -44,6 +45,10 @@ export class SharedApplicationServer {
 		(req: IncomingMessage, res: ServerResponse) => Promise<void>
 	>();
 	private oauthCallbacks = new Map<string, OAuthCallback>();
+	private oauthStates = new Map<
+		string,
+		{ createdAt: number; redirectUri?: string }
+	>();
 	private pendingApprovals = new Map<string, ApprovalCallback>();
 	private port: number;
 	private host: string;
@@ -62,6 +67,13 @@ export class SharedApplicationServer {
 	}
 
 	/**
+	 * Get the base URL for the server (public URL if available, otherwise local URL)
+	 */
+	private getBaseUrl(): string {
+		return process.env.CYRUS_BASE_URL || `http://${this.host}:${this.port}`;
+	}
+
+	/**
 	 * Initialize the Fastify app instance (must be called before registering routes)
 	 */
 	initializeFastify(): void {
@@ -71,6 +83,177 @@ export class SharedApplicationServer {
 
 		this.app = Fastify({
 			logger: false,
+		});
+
+		// Add OAuth authorize endpoint for self-hosted mode
+		this.app.get("/oauth/authorize", async (request, reply) => {
+			const query = request.query as { callback?: string };
+			const callbackUrl = query.callback; // This is the CLI's localhost listener
+			const clientId = process.env.LINEAR_CLIENT_ID;
+
+			if (!clientId) {
+				return reply
+					.code(400)
+					.send({ error: "LINEAR_CLIENT_ID not configured" });
+			}
+
+			if (!callbackUrl) {
+				return reply.code(400).send({ error: "Missing callback parameter" });
+			}
+
+			// Generate state for CSRF protection
+			const state = randomUUID();
+
+			// Store state with expiration (10 minutes)
+			this.oauthStates.set(state, {
+				createdAt: Date.now(),
+				redirectUri: callbackUrl,
+			});
+
+			// Clean up expired states
+			const now = Date.now();
+			for (const [stateKey, stateData] of this.oauthStates) {
+				if (now - stateData.createdAt > 10 * 60 * 1000) {
+					this.oauthStates.delete(stateKey);
+				}
+			}
+
+			// Use the public URL for Linear's redirect
+			const redirectUri = `${this.getBaseUrl()}/callback`;
+
+			const scopes = [
+				"read",
+				"write",
+				"issues:create",
+				"comments:create",
+				"app:assignable",
+				"app:mentionable",
+			];
+			const linearAuthUrl = `https://linear.app/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&state=${state}&scope=${scopes.join(",")}&actor=app&prompt=consent`;
+
+			return reply.redirect(linearAuthUrl);
+		});
+
+		// Add OAuth callback endpoint for self-hosted mode
+		this.app.get("/callback", async (request, reply) => {
+			const query = request.query as {
+				code?: string;
+				error?: string;
+				state?: string;
+			};
+			const { code, error, state } = query;
+
+			if (error) {
+				return reply.code(400).send({ error });
+			}
+
+			if (!code) {
+				return reply.code(400).send({ error: "Missing code parameter" });
+			}
+
+			if (!state) {
+				return reply.code(400).send({ error: "Missing state parameter" });
+			}
+
+			// Validate state
+			const stateData = this.oauthStates.get(state);
+			if (!stateData) {
+				return reply.code(400).send({ error: "Invalid or expired state" });
+			}
+			this.oauthStates.delete(state);
+
+			try {
+				// Exchange code for token
+				const clientId = process.env.LINEAR_CLIENT_ID;
+				const clientSecret = process.env.LINEAR_CLIENT_SECRET;
+
+				const tokenResponse = await fetch(
+					"https://api.linear.app/oauth/token",
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							grant_type: "authorization_code",
+							code,
+							client_id: clientId || "",
+							client_secret: clientSecret || "",
+							redirect_uri: `${this.getBaseUrl()}/callback`,
+						}),
+					},
+				);
+
+				if (!tokenResponse.ok) {
+					const errorText = await tokenResponse.text();
+					throw new Error(`Token exchange failed: ${errorText}`);
+				}
+
+				const tokenData = (await tokenResponse.json()) as {
+					access_token: string;
+				};
+
+				if (!tokenData.access_token) {
+					throw new Error("Failed to obtain access token");
+				}
+
+				// Get workspace info
+				const workspaceResponse = await fetch(
+					"https://api.linear.app/graphql",
+					{
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							Authorization: `Bearer ${tokenData.access_token}`,
+						},
+						body: JSON.stringify({
+							query: "query { organization { id name } }",
+						}),
+					},
+				);
+
+				if (!workspaceResponse.ok) {
+					throw new Error("Failed to get workspace info");
+				}
+
+				const workspaceData = (await workspaceResponse.json()) as {
+					data: { organization: { id: string; name: string } };
+				};
+
+				const credentials = {
+					linearToken: tokenData.access_token,
+					linearWorkspaceId: workspaceData.data.organization.id,
+					linearWorkspaceName: workspaceData.data.organization.name,
+				};
+
+				// Resolve waiting internal callbacks (if any)
+				for (const [id, callback] of this.oauthCallbacks) {
+					callback.resolve(credentials);
+					this.oauthCallbacks.delete(id);
+				}
+
+				// REDIRECT back to the CLI (localhost) with the token
+				if (stateData.redirectUri) {
+					const cliUrl = new URL(stateData.redirectUri);
+					cliUrl.searchParams.set("token", credentials.linearToken);
+					cliUrl.searchParams.set("workspaceId", credentials.linearWorkspaceId);
+					cliUrl.searchParams.set(
+						"workspaceName",
+						credentials.linearWorkspaceName,
+					);
+					return reply.redirect(cliUrl.toString());
+				}
+
+				return reply.type("text/html").send(`
+					<html>
+						<body style="font-family: system-ui; text-align: center; padding-top: 50px;">
+							<h1>✅ Authorization Successful</h1>
+							<p>Cyrus is now connected to <strong>${credentials.linearWorkspaceName}</strong>.</p>
+							<p>You can close this window and return to your terminal.</p>
+						</body>
+					</html>
+				`);
+			} catch (e) {
+				return reply.code(500).send({ error: (e as Error).message });
+			}
 		});
 	}
 
